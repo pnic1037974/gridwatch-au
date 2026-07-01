@@ -1,4 +1,4 @@
-# venv / build (anchored to repo root so docs/build/ is NOT ignored)
+# virtual environment and build files
 .venv/
 /build/
 /dist/
@@ -6,16 +6,19 @@
 __pycache__/
 *.py[cod]
 
-# pytest / coverage
+# pytest / ruff caches
 .pytest_cache/
 .coverage
-htmlcov/
-
-# generated artefacts (datasets, ledgers, charts) — never commit these
-data/*
-outputs/*
 .ruff_cache/
 
-# keep the directories themselves
+# secrets — never commit the API key
+.env
+
+# large generated leftovers kept in legacy for reference (never commit these)
+legacy/old_data/ledger.jsonl
+
+# the app writes readings.json / summary.json into data/ at runtime, so ignore
+# generated data but keep the folder and the example CSV
+data/*
 !data/.gitkeep
-!outputs/.gitkeep
+!data/example_readings.csv

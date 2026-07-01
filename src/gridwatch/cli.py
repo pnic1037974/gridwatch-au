@@ -1,413 +1,404 @@
-"""GridWatch AU — menu-driven CLI (Track 5, the driving adapter).
+"""The terminal menu — this is what you run.
 
-Thin: it parses input, calls the `EnergyGridManager`, and prints results. Every
-action catches `GridWatchError` and reports it, so the app never crashes on bad
-input, a network failure, or a corrupt file.
+Arrow keys when the terminal supports it (via questionary), otherwise a plain
+numbered menu so it still works anywhere (and with piped input in tests).
+
+GridWatch AU — CST182.2 Project 2
 """
 
-from __future__ import annotations
+import sys
 
-import csv
-from datetime import UTC, datetime
-from pathlib import Path
+from gridwatch.api import ApiError
+from gridwatch.dashboard import TerminalDashboard
+from gridwatch.manager import GridWatchManager
+from gridwatch.models import VALID_REGIONS, ValidationError
+from gridwatch.storage import StorageError
 
-from gridwatch.adapters.csv_repo import CsvRepository
-from gridwatch.adapters.json_repo import JsonRepository
-from gridwatch.adapters.jsonl_ledger import JsonlEventLedger
-from gridwatch.adapters.openelectricity import OpenElectricityClient
-from gridwatch.adapters.parquet_ledger import ParquetEventLedger
-from gridwatch.adapters.sqlite_repo import SqliteRepository
-from gridwatch.application.manager import EnergyGridManager
-from gridwatch.application.query import COLUMNS, QueryResult
-from gridwatch.contracts.fueltech import classify
-from gridwatch.contracts.readings import (
-    DemandReading,
-    EmissionReading,
-    PowerReading,
-    PriceReading,
-)
-from gridwatch.contracts.regions import NEM_REGIONS, validate_region
-from gridwatch.exceptions import GridWatchError, ValidationError
-from gridwatch.viz import charts
-
-MENU = """
-=== GridWatch AU — NEM generation & emissions ===
- 1) Fetch live data for a region (API)
- 2) List loaded regions
- 3) Summarise a region
- 4) Compare all loaded regions
- 5) Search readings
- 6) Visualise (chart)
- 7) Save dataset
- 8) Load dataset
- 9) Add a manual reading
-10) Delete readings
-11) Bulk fetch all regions -> append-only ledger
-12) Load state from a ledger (replay)
-13) Browse / query the data table (filters, paging, CSV export)
-14) Trends — summarise by hour/day/week/month
- 0) Exit
-"""
-
-_REPOS = {"json": JsonRepository, "csv": CsvRepository, "sqlite": SqliteRepository}
-_LEDGERS = {"jsonl": JsonlEventLedger, "parquet": ParquetEventLedger}
-
-# region-scoped chart kinds (each takes a Region + output path)
-_REGION_CHARTS = {
-    "price": charts.price_trend_chart,
-    "stack": charts.generation_stack_chart,
-    "sharetime": charts.renewable_share_over_time,
-    "demandgen": charts.demand_vs_generation_chart,
-    "emissionstime": charts.emissions_over_time,
-    "duration": charts.price_duration_curve,
-}
+# Common fuels to offer when editing, on top of whatever is in the data.
+COMMON_FUELS = {"solar", "wind", "hydro", "coal", "gas", "distillate", "bioenergy"}
 
 
 class GridWatchCLI:
-    def __init__(
-        self, manager: EnergyGridManager, *, out=print, input_fn=input, chart_dir="outputs"
-    ):
-        self.manager = manager
-        self.out = out
-        self.input_fn = input_fn
-        self.chart_dir = Path(chart_dir)
+    """The menu and the prompts for each action."""
 
-    # --- actions (each self-contained, returns success) -------------------
-    def fetch(self, region: str) -> bool:
-        try:
-            reg = self.manager.import_region(region)
-            self.out(f"Imported {len(reg)} readings for {reg.name} ({reg.code}).")
-            return True
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
+    # The menu in one place: (label, method to call). Both menu styles use this.
+    MENU = [
+        ("Fetch latest data from API", "fetch_latest_data"),
+        ("Fetch 5 years of history from API", "fetch_history_data"),
+        ("Load sample data", "load_sample_data"),
+        ("View all readings", "view_all_readings"),
+        ("Search by region", "search_by_region"),
+        ("Search by fuel", "search_by_fuel"),
+        ("Sort readings", "sort_readings"),
+        ("Edit reading", "edit_reading"),
+        ("Delete reading", "delete_reading"),
+        ("Show renewable dashboard", "show_renewable_dashboard"),
+        ("Show generation by fuel", "show_fuel_totals"),
+        ("Open interactive dashboard", "open_interactive_dashboard"),
+        ("Export summary", "export_summary"),
+        ("Clear all readings", "clear_all_readings"),
+    ]
 
-    def list_regions(self) -> bool:
-        regions = self.manager.regions()
-        if not regions:
-            self.out("No regions loaded. Use 'Fetch' or 'Load' first.")
-            return True
-        for reg in regions:
-            self.out(f"  {reg.code} — {reg.name}: {len(reg)} readings")
-        return True
+    def __init__(self):
+        # The CLI just collects input; the manager and dashboard do the work.
+        self.manager = GridWatchManager()
+        self.dashboard = TerminalDashboard()
 
-    def summary(self, region: str) -> bool:
-        try:
-            data = self.manager.summarise(region).as_dict()
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        self.out(f"--- {data['region']} (last 7d) ---")
-        self.out(f"  Total generation:    {data['total_generation_mwh']:.1f} MWh")
-        self.out(f"  Renewable share:     {data['renewable_share_pct']:.1f} %")
-        self.out(f"  Total emissions:     {data['total_emissions_tco2e']:.1f} tCO2e")
-        intensity = data["emissions_intensity_tco2e_per_mwh"]
-        self.out(f"  Emissions intensity: {intensity:.3f} tCO2e/MWh")
-        avg, peak = data["avg_price_aud_mwh"], data["peak_price_aud_mwh"]
-        self.out(f"  Avg / peak price:    {avg} / {peak} AUD/MWh")
-        self.out(f"  Generation by fuel:  {data['by_category_mwh']}")
-        return True
-
-    def compare(self) -> bool:
-        summaries = self.manager.compare()
-        if not summaries:
-            self.out("No regions loaded to compare.")
-            return True
-        self.out(f"{'Region':<8}{'Renewable %':>13}{'Intensity':>12}{'Gen MWh':>12}")
-        for s in sorted(summaries, key=lambda x: x.renewable_share, reverse=True):
-            self.out(
-                f"{s.region:<8}{s.renewable_share * 100:>12.1f}%"
-                f"{s.emissions_intensity:>12.3f}{s.total_generation_mwh:>12.0f}"
-            )
-        return True
-
-    def search(self, *, region=None, metric=None, renewable_only=False, fuel_tech=None) -> bool:
-        try:
-            criteria = {"renewable_only": renewable_only}
-            if metric:
-                criteria["metric"] = metric
-            if fuel_tech:
-                criteria["fuel_tech"] = fuel_tech
-            results = self.manager.search(region=region, **criteria)
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        self.out(f"{len(results)} reading(s) matched.")
-        for r in results[:20]:
-            self.out(f"  {r.timestamp.isoformat()}  {r.label()} = {r.value} {r.unit}")
-        if len(results) > 20:
-            self.out(f"  … and {len(results) - 20} more")
-        return True
-
-    def visualise(self, kind: str, region: str | None = None) -> bool:
-        try:
-            self.chart_dir.mkdir(parents=True, exist_ok=True)
-            tag = (region or "all").upper()
-            path = self.chart_dir / f"{kind}_{tag}.png"
-            if kind == "fuelmix":
-                charts.fuel_mix_chart(self.manager.summarise(region), path)
-            elif kind == "share":
-                charts.renewable_share_chart(self.manager.compare(), path)
-            elif kind == "emissions":
-                charts.emissions_chart(self.manager.compare(), path)
-            elif kind in _REGION_CHARTS:
-                _REGION_CHARTS[kind](self.manager.get_region(region), path)
-            else:
-                raise ValidationError(f"unknown chart kind {kind!r}")
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        self.out(f"Chart written to {path}")
-        return True
-
-    def save(self, fmt: str, path: str | Path) -> bool:
-        repo_cls = _REPOS.get(fmt.lower())
-        if repo_cls is None:
-            self.out(f"Error: unknown format {fmt!r} (use json, csv, or sqlite)")
-            return False
-        try:
-            self.manager.save(repo_cls(), path)
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        self.out(f"Saved {len(self.manager.regions())} region(s) to {path}")
-        return True
-
-    def load(self, fmt: str, path: str | Path) -> bool:
-        repo_cls = _REPOS.get(fmt.lower())
-        if repo_cls is None:
-            self.out(f"Error: unknown format {fmt!r} (use json, csv, or sqlite)")
-            return False
-        try:
-            self.manager.load(repo_cls(), path)
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        self.out(f"Loaded {len(self.manager.regions())} region(s) from {path}")
-        return True
-
-    def bulk_fetch(self, ledger_fmt: str, path: str | Path) -> bool:
-        ledger_cls = _LEDGERS.get(ledger_fmt.lower())
-        if ledger_cls is None:
-            self.out(f"Error: unknown ledger format {ledger_fmt!r} (use jsonl or parquet)")
-            return False
-        try:
-            counts = self.manager.bulk_fetch(ledger_cls(path))
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        total = sum(counts.values())
-        self.out(f"Appended {total} events to {path}: {counts}")
-        return True
-
-    def load_ledger(self, ledger_fmt: str, path: str | Path) -> bool:
-        ledger_cls = _LEDGERS.get(ledger_fmt.lower())
-        if ledger_cls is None:
-            self.out(f"Error: unknown ledger format {ledger_fmt!r} (use jsonl or parquet)")
-            return False
-        try:
-            self.manager.load_from_ledger(ledger_cls(path))
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        self.out(f"Replayed ledger {path} → {len(self.manager.regions())} region(s).")
-        return True
-
-    def _render_table(self, result: QueryResult) -> None:
-        if not result.rows:
-            self.out("No rows match.")
-            return
-        widths = {col: len(col) for col in COLUMNS}
-        cells = []
-        for row in result.rows:
-            cell = {col: ("" if row.get(col) is None else str(row.get(col))) for col in COLUMNS}
-            for col in COLUMNS:
-                widths[col] = max(widths[col], len(cell[col]))
-            cells.append(cell)
-        self.out("  ".join(col.ljust(widths[col]) for col in COLUMNS))
-        self.out("  ".join("-" * widths[col] for col in COLUMNS))
-        for cell in cells:
-            self.out("  ".join(cell[col].ljust(widths[col]) for col in COLUMNS))
-        first = result.offset + 1 if result.shown else 0
-        self.out(f"showing {first}-{result.offset + result.shown} of {result.total}")
-
-    def browse(self, *, page: int = 1, page_size: int = 20, **filters) -> QueryResult | None:
-        try:
-            offset = (max(page, 1) - 1) * page_size
-            result = self.manager.query(limit=page_size, offset=offset, **filters)
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return None
-        self._render_table(result)
-        return result
-
-    def export_query(self, path: str | Path, **filters) -> bool:
-        try:
-            result = self.manager.query(limit=None, **filters)
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        try:
-            with open(path, "w", newline="", encoding="utf-8") as handle:
-                writer = csv.DictWriter(handle, fieldnames=COLUMNS, extrasaction="ignore")
-                writer.writeheader()
-                for row in result.rows:
-                    writer.writerow({col: row.get(col) for col in COLUMNS})
-        except OSError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        self.out(f"Exported {len(result.rows)} rows to {path}")
-        return True
-
-    def trends(self, period, region=None) -> bool:
-        try:
-            points = self.manager.trends(period, region=region)
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        if not points:
-            self.out("No data. Fetch or load a dataset first.")
-            return True
-        cols = [
-            "period",
-            "region",
-            "generation_mwh",
-            "renewable_share_pct",
-            "emissions_intensity",
-            "avg_price",
-        ]
-        rows = [p.as_dict() for p in points]
-        widths = {c: max(len(c), max(len(str(r.get(c, ""))) for r in rows)) for c in cols}
-        self.out("  ".join(c.ljust(widths[c]) for c in cols))
-        self.out("  ".join("-" * widths[c] for c in cols))
-        for r in rows:
-            self.out("  ".join(str(r.get(c, "")).ljust(widths[c]) for c in cols))
-        return True
-
-    def add_reading(self, region, metric, value, interval, fuel_tech=None, timestamp=None) -> bool:
-        try:
-            code = validate_region(region)
-            ts = timestamp or datetime.now(UTC)
-            val = float(value)
-            iv = int(interval)
-            m = metric.strip().lower()
-            if m == "power":
-                reading = PowerReading(code, ts, val, iv, fuel=classify(fuel_tech or ""))
-            elif m == "emissions":
-                reading = EmissionReading(code, ts, val, iv, fuel=classify(fuel_tech or ""))
-            elif m == "price":
-                reading = PriceReading(code, ts, val, iv)
-            elif m == "demand":
-                reading = DemandReading(code, ts, val, iv)
-            else:
-                raise ValidationError(f"unknown metric {metric!r} (power/emissions/price/demand)")
-            self.manager.add_reading(reading)
-        except (GridWatchError, ValueError) as exc:
-            self.out(f"Error: {exc}")
-            return False
-        self.out(f"Added {reading.label()} = {val} {reading.unit}")
-        return True
-
-    def delete(self, region, metric) -> bool:
-        wanted = metric.strip().lower()
-        try:
-            removed = self.manager.delete_readings(region, lambda r: r.metric == wanted)
-        except GridWatchError as exc:
-            self.out(f"Error: {exc}")
-            return False
-        self.out(f"Removed {removed} reading(s) from {region.upper()}.")
-        return True
-
-    # --- interactive loop -------------------------------------------------
-    def _ask(self, prompt: str) -> str:
-        try:
-            return self.input_fn(prompt).strip()
-        except (EOFError, KeyboardInterrupt):
-            return "0"
-
-    def run(self) -> None:
-        self.out(f"Valid NEM regions: {', '.join(NEM_REGIONS)}")
+    def run(self):
         while True:
-            self.out(MENU)
-            choice = self._ask("Choose: ")
+            action = self.choose_action()
+            if action is None:  # Exit, or the menu was cancelled
+                print("\nGoodbye from GridWatch AU.\n")
+                break
+            getattr(self, action)()
+
+    def choose_action(self):
+        """Pick an option; return the method name to call (None = Exit)."""
+        # Arrow-key menu only on a real terminal.
+        if sys.stdin.isatty():
+            try:
+                import questionary
+
+                # "exit" sentinel: questionary turns a None value back into the
+                # label, so I can't use None to mean Exit here.
+                choice = questionary.select(
+                    "GRIDWATCH AU — choose an option (use arrow keys):",
+                    choices=[
+                        questionary.Choice(title=label, value=method)
+                        for label, method in self.MENU
+                    ]
+                    + [questionary.Choice(title="Exit", value="exit")],
+                ).ask()
+
+                # None = Ctrl+C / Esc, treat like Exit.
+                if choice is None or choice == "exit":
+                    return None
+                return choice
+            except ImportError:
+                pass  # no questionary -> numbered menu
+
+        return self._numbered_choice()
+
+    def _numbered_choice(self):
+        print()
+        print("=" * 50)
+        print("GRIDWATCH AU — TERMINAL MANAGEMENT SYSTEM")
+        print("=" * 50)
+        for number, (label, _method) in enumerate(self.MENU, start=1):
+            print(f"{number}. {label}")
+        print("0. Exit")
+        print("=" * 50)
+
+        while True:
+            choice = input("Choose an option: ").strip()
             if choice == "0":
-                self.out("Goodbye.")
+                return None
+            if choice.isdigit() and 1 <= int(choice) <= len(self.MENU):
+                return self.MENU[int(choice) - 1][1]
+            print("Invalid choice. Please choose a number from the menu.")
+
+    # ----- small input helpers (arrow keys on a real terminal) -----------
+
+    def _select(self, message, choices, default=None):
+        """Pick one of `choices` with arrow keys. Returns None if cancelled."""
+        if not choices:
+            return None
+        if sys.stdin.isatty():
+            try:
+                import questionary
+
+                return questionary.select(message, choices=choices, default=default).ask()
+            except ImportError:
+                pass
+        # Fallback for piped input: a numbered prompt.
+        print(f"\n{message}")
+        for number, choice in enumerate(choices, start=1):
+            print(f"  {number}. {choice}")
+        raw = input("> ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(choices):
+            return choices[int(raw) - 1]
+        return raw or default
+
+    def _text(self, message, default=""):
+        """Free-text prompt that keeps `default` when left blank."""
+        if sys.stdin.isatty():
+            try:
+                import questionary
+
+                answer = questionary.text(message, default=str(default)).ask()
+                return default if answer is None else answer
+            except ImportError:
+                pass
+        raw = input(f"{message} [{default}]: ")
+        return raw or default
+
+    def _confirm(self, message):
+        if sys.stdin.isatty():
+            try:
+                import questionary
+
+                return bool(questionary.confirm(message, default=False).ask())
+            except ImportError:
+                pass
+        return input(f"{message} (y/N): ").strip().lower() == "y"
+
+    def _present_regions(self):
+        return sorted({r.region for r in self.manager.get_all_readings()})
+
+    def _present_fuels(self):
+        return sorted({r.fuel for r in self.manager.get_all_readings()})
+
+    def _show_readings(self, readings, title="Readings", sort_field="timestamp", reverse=False):
+        """Open the interactive table on a terminal; plain text otherwise."""
+        if not readings:
+            print("\nNo readings found.\n")
+            return
+
+        if sys.stdin.isatty():
+            try:
+                from gridwatch.tui import ReadingsViewer
+
+                ReadingsViewer(readings, title, sort_field, reverse).run()
                 return
-            elif choice == "1":
-                self.fetch(self._ask("Region (e.g. SA1): "))
-            elif choice == "2":
-                self.list_regions()
-            elif choice == "3":
-                self.summary(self._ask("Region: "))
-            elif choice == "4":
-                self.compare()
-            elif choice == "5":
-                self.search(
-                    region=self._ask("Region (blank = all): ") or None,
-                    metric=self._ask("Metric (blank = any): ") or None,
-                    renewable_only=self._ask("Renewable only? (y/N): ").lower().startswith("y"),
-                )
-            elif choice == "6":
-                self.visualise(
-                    self._ask(
-                        "Chart (share/emissions = all; "
-                        "fuelmix/price/stack/sharetime/demandgen/emissionstime/duration = region): "
-                    ).lower(),
-                    self._ask("Region (blank for share/emissions): ") or None,
-                )
-            elif choice == "7":
-                self.save(self._ask("Format (json/csv/sqlite): "), self._ask("Path: "))
-            elif choice == "8":
-                self.load(self._ask("Format (json/csv/sqlite): "), self._ask("Path: "))
-            elif choice == "9":
-                self.add_reading(
-                    self._ask("Region: "),
-                    self._ask("Metric (power/emissions/price/demand): "),
-                    self._ask("Value: "),
-                    self._ask("Interval minutes: "),
-                    self._ask("Fuel tech (for power/emissions, else blank): ") or None,
-                )
-            elif choice == "10":
-                self.delete(self._ask("Region: "), self._ask("Metric: "))
-            elif choice == "11":
-                self.bulk_fetch(self._ask("Ledger format (jsonl/parquet): "), self._ask("Path: "))
-            elif choice == "12":
-                self.load_ledger(self._ask("Ledger format (jsonl/parquet): "), self._ask("Path: "))
-            elif choice == "13":
-                self._browse_interactive()
-            elif choice == "14":
-                self.trends(
-                    self._ask("Period (hour/day/week/month): ") or "day",
-                    self._ask("Region (blank = all): ") or None,
-                )
+            except ImportError:
+                pass  # no textual -> fall back to the text table
+            except Exception as error:  # e.g. not a real terminal
+                print(f"\n(Could not open the table view: {error})")
+
+        self.dashboard.print_readings_table(readings)
+
+    def _pick_reading(self, title):
+        """Let the user choose one reading. Returns the reading, or None."""
+        try:
+            readings = self.manager.get_all_readings()
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
+            return None
+        if not readings:
+            print("\nNo readings to choose from.\n")
+            return None
+
+        # On a terminal: pick from the interactive table (Enter selects a row).
+        if sys.stdin.isatty():
+            try:
+                from gridwatch.tui import ReadingsViewer
+
+                return ReadingsViewer(readings, title, pick=True).run()
+            except ImportError:
+                pass
+            except Exception as error:
+                print(f"\n(Could not open the picker: {error})")
+
+        # Fallback: numbered text table, then type the number.
+        self.dashboard.print_readings_table(readings)
+        raw = input("Enter reading number: ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(readings):
+            return readings[int(raw) - 1]
+        print("\nNo reading selected.\n")
+        return None
+
+    def fetch_latest_data(self):
+        region = self._select("Region to fetch:", sorted(VALID_REGIONS))
+        if region is None:
+            return
+
+        # On any API/network problem, keep the saved data and just say so.
+        try:
+            added = self.manager.fetch_latest(region)
+            if added:
+                print(f"\nFetched and saved {added} new readings.\n")
             else:
-                self.out("Unknown choice.")
+                print("\nNo new readings — the latest data is already saved.\n")
+        except ApiError as error:
+            print(f"\nCould not fetch from the API: {error}")
+            print("Your saved data has not changed.\n")
+        except (ValidationError, StorageError) as error:
+            print(f"\nError: {error}\n")
 
-    def _browse_interactive(self) -> None:
-        filters = {
-            "region": self._ask("Region (blank = all): ") or None,
-            "metric": self._ask("Metric (blank = any): ") or None,
-            "fuel_tech": self._ask("Fuel tech (blank = any): ") or None,
-            "renewable_only": self._ask("Renewable only? (y/N): ").lower().startswith("y"),
-            "sort_by": self._ask("Sort by (timestamp/value/region/metric): ") or "timestamp",
-        }
-        page = 1
-        while True:
-            self.browse(page=page, **filters)
-            nav = self._ask("[n]ext / [p]rev / [e]xport CSV / [q]uit: ").lower()
-            if nav == "n":
-                page += 1
-            elif nav == "p":
-                page = max(1, page - 1)
-            elif nav == "e":
-                self.export_query(self._ask("CSV path: "), **filters)
+    def fetch_history_data(self):
+        print("\nFetch History")
+        print("About 5 years of monthly data for all regions.")
+        print("Needs internet and may take a few seconds...")
+
+        try:
+            added = self.manager.fetch_history()
+            if added:
+                print(f"\nFetched and saved {added} new monthly readings.\n")
             else:
-                return
+                print("\nNo new readings — the history is already saved.\n")
+        except ApiError as error:
+            print(f"\nCould not fetch history: {error}")
+            print("Your saved data has not changed.\n")
+        except (ValidationError, StorageError) as error:
+            print(f"\nError: {error}\n")
+
+    def load_sample_data(self):
+        count = self.manager.load_sample_data()
+        if count:
+            print(f"\nLoaded {count} sample readings.\n")
+        else:
+            print("\nSample data is already loaded.\n")
+
+    def view_all_readings(self):
+        try:
+            self._show_readings(self.manager.get_all_readings(), "All readings")
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
+
+    def search_by_region(self):
+        try:
+            regions = self._present_regions()
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
+            return
+        if not regions:
+            print("\nNo readings yet — fetch or load data first.\n")
+            return
+
+        region = self._select("Search which region?", regions)
+        if region is None:
+            return
+        self._show_readings(self.manager.search_by_region(region), f"Region: {region}")
+
+    def search_by_fuel(self):
+        try:
+            fuels = self._present_fuels()
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
+            return
+        if not fuels:
+            print("\nNo readings yet — fetch or load data first.\n")
+            return
+
+        fuel = self._select("Search which fuel?", fuels)
+        if fuel is None:
+            return
+        self._show_readings(self.manager.search_by_fuel(fuel), f"Fuel: {fuel}")
+
+    def sort_readings(self):
+        field = self._select("Sort by:", list(self.manager.SORT_KEYS))
+        if field is None:
+            return
+        order = self._select("Order:", ["Low to high", "High to low"])
+        if order is None:
+            return
+
+        try:
+            readings = self.manager.get_all_readings()
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
+            return
+        self._show_readings(readings, "All readings", field, reverse=(order == "High to low"))
+
+    def edit_reading(self):
+        # Pick the reading from the interactive table (no numbers to remember).
+        current = self._pick_reading("Select a reading to edit")
+        if current is None:
+            return
+        number = self.manager.find_number(current)
+        if number is None:
+            print("\nThat reading is no longer saved.\n")
+            return
+
+        print(f"\nEditing {current.region} / {current.fuel} ({current.timestamp}).")
+        # Region and fuel are picked from a list; the rest is typed (Enter keeps).
+        region = self._select("Region:", sorted(VALID_REGIONS), default=current.region)
+        fuel_choices = sorted(set(self._present_fuels()) | COMMON_FUELS | {current.fuel})
+        fuel = self._select("Fuel:", fuel_choices, default=current.fuel)
+        if region is None or fuel is None:
+            print("\nCancelled — nothing changed.\n")
+            return
+
+        timestamp = self._text("Timestamp:", current.timestamp)
+        generation_mw = self._text("Generation MW:", current.generation_mw)
+        emissions_tonnes = self._text("Emissions tonnes:", current.emissions_tonnes)
+
+        try:
+            updated = self.manager.update_reading(
+                str(number), timestamp, region, fuel, generation_mw, emissions_tonnes
+            )
+            print(f"\nUpdated reading for {updated.region} / {updated.fuel}.\n")
+        except ValidationError as error:
+            print(f"\nInput error: {error}\n")
+        except (ValueError, StorageError) as error:
+            print(f"\nEdit error: {error}\n")
+
+    def delete_reading(self):
+        reading = self._pick_reading("Select a reading to delete")
+        if reading is None:
+            return
+        number = self.manager.find_number(reading)
+        if number is None:
+            print("\nThat reading is no longer saved.\n")
+            return
+
+        if not self._confirm(f"Delete {reading.region} / {reading.fuel} ({reading.timestamp})?"):
+            print("\nCancelled — nothing was deleted.\n")
+            return
+
+        try:
+            deleted = self.manager.delete_reading(str(number))
+            print(f"\nDeleted {deleted.region} / {deleted.fuel} reading.\n")
+        except (ValueError, StorageError) as error:
+            print(f"\nDelete error: {error}\n")
+
+    def show_renewable_dashboard(self):
+        try:
+            self.dashboard.print_renewable_dashboard(self.manager.summary_by_region())
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
+
+    def show_fuel_totals(self):
+        try:
+            self.dashboard.print_fuel_totals(self.manager.fuel_totals())
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
+
+    def open_interactive_dashboard(self):
+        # Textual takes over the terminal, then hands it back on quit.
+        try:
+            from gridwatch.tui import GridWatchDashboard
+        except ImportError:
+            print("\nThe interactive dashboard needs 'textual': pip install textual\n")
+            return
+        try:
+            GridWatchDashboard(self.manager).run()
+        except Exception as error:  # e.g. not a real terminal
+            print(f"\nCould not open the interactive dashboard: {error}\n")
+
+    def export_summary(self):
+        try:
+            path = self.manager.export_summary()
+            print(f"\nSummary exported to {path}\n")
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
+
+    def clear_all_readings(self):
+        # Useful before switching between history and snapshot data.
+        try:
+            count = len(self.manager.get_all_readings())
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
+            return
+
+        if count == 0:
+            print("\nThere are no readings to clear.\n")
+            return
+
+        # Defaults to No, since this can't be undone.
+        if not self._confirm(f"Delete all {count} saved readings?"):
+            print("\nCancelled — nothing was deleted.\n")
+            return
+
+        try:
+            removed = self.manager.clear_readings()
+            print(f"\nCleared {removed} readings. The dataset is now empty.\n")
+        except StorageError as error:
+            print(f"\nStorage error: {error}\n")
 
 
-def main() -> None:
-    manager = EnergyGridManager(source=OpenElectricityClient())
-    GridWatchCLI(manager).run()
+def main():
+    GridWatchCLI().run()
 
 
 if __name__ == "__main__":

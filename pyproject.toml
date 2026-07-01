@@ -4,39 +4,30 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gridwatch-au"
-version = "0.1.0"
-description = "A management system for Australian NEM electricity generation & emissions (UN SDG 7/13)."
+version = "0.3.0"
+description = "A terminal-based management system for Australian electricity generation readings."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "requests>=2.31",
-    "matplotlib>=3.8",
-    "pyarrow>=15.0",
-    "flask>=3.0",
+  "questionary>=2.0",  # arrow-key menu navigation
+  "textual>=0.60",     # interactive dashboard
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0",
-    "ruff>=0.6",
-    "pre-commit>=3.7",
+  "pytest>=8.0",
+  "ruff>=0.6",
 ]
 
 [project.scripts]
 gridwatch = "gridwatch.cli:main"
+gridwatch-dashboard = "gridwatch.tui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.setuptools.package-data]
-"gridwatch.web" = ["templates/*.html", "static/*.js"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = [
-    "slow: tests that are slower / hit larger fixtures (deselect with -m 'not slow')",
-    "network: tests that require live network access (deselected by default in CI)",
-]
 addopts = "-q"
 
 [tool.ruff]

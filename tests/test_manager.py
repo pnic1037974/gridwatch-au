@@ -1,87 +1,135 @@
-from datetime import UTC, datetime
+"""Tests for GridWatchManager: search, sort, fetch+dedup, edit, summaries."""
 
-import pytest
-
-from gridwatch.adapters.fake_source import FakeDataSource
-from gridwatch.adapters.json_repo import JsonRepository
-from gridwatch.application.manager import EnergyGridManager
-from gridwatch.contracts.fueltech import classify
-from gridwatch.contracts.readings import EmissionReading, PowerReading, PriceReading
-from gridwatch.contracts.summary import RegionSummary
-from gridwatch.exceptions import DataSourceError, RegionNotFoundError
-
-TS = datetime(2026, 5, 26, 12, 0, tzinfo=UTC)
+from gridwatch.manager import GridWatchManager
+from gridwatch.models import EnergyReading
+from gridwatch.storage import ReadingStore
 
 
-def _sa1_readings():
-    return [
-        PowerReading("SA1", TS, 100.0, 60, fuel=classify("wind")),
-        PowerReading("SA1", TS, 100.0, 60, fuel=classify("coal_black")),
-        EmissionReading("SA1", TS, 90.0, 60, fuel=classify("coal_black")),
-        PriceReading("SA1", TS, 100.0, 5),
-    ]
+def make_manager(tmp_path):
+    # Manager that saves to a temp file, so tests don't touch real data.
+    store = ReadingStore(tmp_path / "readings.json")
+    return GridWatchManager(store)
 
 
-def _manager_with_sa1():
-    src = FakeDataSource({"SA1": _sa1_readings()})
-    mgr = EnergyGridManager(source=src)
-    mgr.import_region("SA1")
-    return mgr
+def test_add_and_search_by_region(tmp_path):
+    manager = make_manager(tmp_path)
+
+    manager.add_reading("2026-06-30 12:00", "VIC", "solar", 100, 5)
+    manager.add_reading("2026-06-30 12:00", "NSW", "coal", 200, 150)
+
+    results = manager.search_by_region("VIC")
+
+    assert len(results) == 1
+    assert results[0].fuel == "solar"
 
 
-def test_import_region_populates_from_source():
-    mgr = _manager_with_sa1()
-    region = mgr.get_region("SA1")
-    assert len(region) == 4
+def test_summary_by_region(tmp_path):
+    manager = make_manager(tmp_path)
+
+    manager.add_reading("2026-06-30 12:00", "VIC", "solar", 50, 5)
+    manager.add_reading("2026-06-30 12:00", "VIC", "coal", 50, 40)
+
+    summary = manager.summary_by_region()
+
+    assert summary["VIC"]["total_mw"] == 100
+    assert summary["VIC"]["renewable_mw"] == 50
+    assert summary["VIC"]["renewable_percent"] == 50
 
 
-def test_import_replaces_on_refetch():
-    mgr = _manager_with_sa1()
-    mgr.import_region("SA1")  # second import should not duplicate
-    assert len(mgr.get_region("SA1")) == 4
+def test_fuel_totals(tmp_path):
+    manager = make_manager(tmp_path)
+
+    manager.add_reading("2026-06-30 12:00", "SA", "wind", 300, 10)
+    manager.add_reading("2026-06-30 12:00", "SA", "gas", 700, 380)
+
+    totals = manager.fuel_totals()
+
+    assert totals["wind"] == 300
+    assert totals["gas"] == 700
 
 
-def test_get_unknown_region_raises():
-    with pytest.raises(RegionNotFoundError):
-        EnergyGridManager().get_region("NSW1")
+def test_fetch_saves_new_and_skips_duplicates(tmp_path):
+    manager = make_manager(tmp_path)
+
+    # A fake fetcher stands in for the real API so no network is used.
+    def fake_fetch(region):
+        return [
+            EnergyReading("2026-06-30 12:05", "SA", "solar", 120, 0),
+            EnergyReading("2026-06-30 12:05", "SA", "gas", 210, 84),
+        ]
+
+    added_first = manager.fetch_latest("SA", fetcher=fake_fetch)
+    added_second = manager.fetch_latest("SA", fetcher=fake_fetch)
+
+    assert added_first == 2
+    assert added_second == 0  # same timestamp/region/fuel -> duplicates skipped
+    assert len(manager.get_all_readings()) == 2
 
 
-def test_import_without_source_raises():
-    with pytest.raises(DataSourceError):
-        EnergyGridManager().import_region("SA1")
+def test_fetch_history_saves_and_dedupes(tmp_path):
+    manager = make_manager(tmp_path)
+
+    # A fake history fetcher (takes no region) stands in for the real API.
+    def fake_history():
+        return [
+            EnergyReading("2025-01-01 00:00", "SA", "wind", 100, 0),
+            EnergyReading("2025-02-01 00:00", "SA", "wind", 110, 0),
+        ]
+
+    added_first = manager.fetch_history(fetcher=fake_history)
+    added_second = manager.fetch_history(fetcher=fake_history)
+
+    assert added_first == 2
+    assert added_second == 0
+    assert len(manager.get_all_readings()) == 2
 
 
-def test_search_across_and_within_regions():
-    mgr = _manager_with_sa1()
-    renewables = mgr.search(region="SA1", metric="power", renewable_only=True)
-    assert [r.fuel.raw for r in renewables] == ["wind"]
-    all_power = mgr.search(metric="power")
-    assert len(all_power) == 2
+def test_clear_readings_empties_the_store(tmp_path):
+    manager = make_manager(tmp_path)
+
+    manager.add_reading("2026-06-30 12:00", "VIC", "solar", 100, 5)
+    manager.add_reading("2026-06-30 12:00", "NSW", "coal", 200, 150)
+
+    removed = manager.clear_readings()
+
+    assert removed == 2
+    assert manager.get_all_readings() == []
 
 
-def test_manual_add_and_delete_reading():
-    mgr = EnergyGridManager()
-    mgr.add_reading(PriceReading("NSW1", TS, 70.0, 5))
-    assert len(mgr.get_region("NSW1")) == 1
-    removed = mgr.delete_readings("NSW1", lambda r: r.metric == "price")
-    assert removed == 1 and len(mgr.get_region("NSW1")) == 0
+def test_sort_readings_by_generation(tmp_path):
+    manager = make_manager(tmp_path)
+
+    manager.add_reading("2026-06-30 12:00", "SA", "gas", 700, 380)
+    manager.add_reading("2026-06-30 12:00", "VIC", "solar", 100, 5)
+    manager.add_reading("2026-06-30 12:00", "NSW", "wind", 300, 10)
+
+    ascending = manager.sort_readings("generation")
+    descending = manager.sort_readings("generation", reverse=True)
+
+    assert [r.generation_mw for r in ascending] == [100, 300, 700]
+    assert [r.generation_mw for r in descending] == [700, 300, 100]
 
 
-def test_summarise_and_compare():
-    mgr = _manager_with_sa1()
-    summary = mgr.summarise("SA1")
-    assert isinstance(summary, RegionSummary)
-    assert summary.renewable_share == pytest.approx(0.5)
-    comparison = mgr.compare()
-    assert len(comparison) == 1 and comparison[0].region == "SA1"
+def test_find_number_locates_a_reading(tmp_path):
+    manager = make_manager(tmp_path)
+    manager.add_reading("2026-06-30 12:00", "VIC", "solar", 100, 5)
+    manager.add_reading("2026-06-30 12:00", "NSW", "coal", 200, 150)
+
+    readings = manager.get_all_readings()
+    assert manager.find_number(readings[1]) == 2
+
+    missing = EnergyReading("2020-01-01 00:00", "SA", "wind", 1, 0)
+    assert manager.find_number(missing) is None
 
 
-def test_save_and_load_round_trip(tmp_path):
-    mgr = _manager_with_sa1()
-    path = tmp_path / "state.json"
-    mgr.save(JsonRepository(), path)
+def test_update_reading_changes_values(tmp_path):
+    manager = make_manager(tmp_path)
 
-    restored = EnergyGridManager()
-    restored.load(JsonRepository(), path)
-    assert len(restored.get_region("SA1")) == 4
-    assert restored.summarise("SA1").renewable_share == pytest.approx(0.5)
+    manager.add_reading("2026-06-30 12:00", "VIC", "coal", 500, 450)
+
+    manager.update_reading("1", "2026-06-30 12:00", "VIC", "solar", 600, 20)
+
+    readings = manager.get_all_readings()
+    assert len(readings) == 1  # updated in place, not added
+    assert readings[0].fuel == "solar"
+    assert readings[0].generation_mw == 600

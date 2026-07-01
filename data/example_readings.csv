@@ -1,0 +1,7 @@
+timestamp,region,fuel,generation_mw,emissions_tonnes
+2026-06-30 12:00,VIC,solar,500,20
+2026-06-30 12:00,VIC,coal,500,450
+2026-06-30 12:00,TAS,hydro,990,5
+2026-06-30 12:00,TAS,gas,10,8
+2026-06-30 12:00,SA,wind,300,10
+2026-06-30 12:00,SA,gas,700,380
